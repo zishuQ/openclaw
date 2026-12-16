@@ -1,6 +1,7 @@
 import Foundation
 import OpenClawChatUI
 import Testing
+import UserNotifications
 @testable import OpenClaw
 
 struct LiveActivityStateMapperTests {
@@ -515,6 +516,15 @@ struct LiveActivityStateMapperTests {
             lastUpdate: Self.now)
 
         #expect(state == nil)
+    }
+
+    @MainActor @Test func `muting sounds keeps a question visible without an audible alert`() throws {
+        let state = try #require(Self.state(Self.turn(active: false, question: "Which file?")))
+
+        #expect(LiveActivityManager.alert(for: state, soundSetting: .disabled) == nil)
+        #expect(LiveActivityManager.alert(for: state, soundSetting: .notSupported) == nil)
+        #expect(LiveActivityManager.alert(for: state, soundSetting: .enabled) != nil)
+        #expect(OpenClawActivityPresentation(state: state).lockLines.map(\.text) == ["Which file?"])
     }
 
     @Test func `the island opens for requests and endings only`() {
