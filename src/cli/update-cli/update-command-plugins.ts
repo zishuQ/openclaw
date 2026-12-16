@@ -467,6 +467,9 @@ async function updatePluginsAfterCoreUpdateWithLease(
   }
   pluginsChanged ||= convergence.changes.length > 0 || convergence.configChanges.length > 0;
 
+  let reloadTargets = pluginsChanged
+    ? collectPluginReloadTargets(pluginInstallRecords, pluginConfig.plugins?.installs ?? {})
+    : undefined;
   if (pluginsChanged) {
     stage.publishing = true;
     const nextInstallRecords = pluginConfig.plugins?.installs ?? {};
@@ -493,10 +496,6 @@ async function updatePluginsAfterCoreUpdateWithLease(
         channels: structuredClone(params.restoredAuthoredChannels) as OpenClawConfig["channels"],
       };
     }
-    setDeferredPluginMigrationConfigFacts(
-      nextConfig,
-      getDeferredPluginMigrationConfigFacts(params.configSnapshot.sourceConfig),
-    );
     const guardedWriteOptions = withUpdateConfigWriteAuthority(
       params.configWriteOptions,
       params.assertCurrent,
@@ -505,6 +504,25 @@ async function updatePluginsAfterCoreUpdateWithLease(
       guardedWriteOptions.assertCurrent?.();
       lease.assertOwned();
     };
+    const { preparePluginUpdateConfigMigration } =
+      await import("../../commands/doctor/shared/plugin-update-config-migration.js");
+    await using migration = reloadTargets?.length
+      ? await preparePluginUpdateConfigMigration({
+          config: nextConfig,
+          snapshot: params.configSnapshot,
+          installRecords: nextInstallRecords,
+          installOwners: reloadTargets.map(({ pluginId }) => pluginId),
+          assertCurrent,
+        })
+      : undefined;
+    nextConfig = migration?.config ?? nextConfig;
+    const deferredPluginMigrations =
+      migration?.deferredPluginMigrations ?? guardedWriteOptions.deferredPluginMigrations;
+    setDeferredPluginMigrationConfigFacts(
+      nextConfig,
+      migration?.deferredPluginMigrations ??
+        getDeferredPluginMigrationConfigFacts(params.configSnapshot.sourceConfig),
+    );
     const assertRecoveryCurrent = () =>
       assertInstalledPluginIdRecoveryCurrent(
         params.configSnapshot.sourceConfig,
@@ -536,21 +554,25 @@ async function updatePluginsAfterCoreUpdateWithLease(
       assertCurrent,
       assertRecoveryCurrent,
     });
-    const recordsOnly =
-      changedPaths.length === 0 &&
-      (await publishPluginRecordsWithoutConfigWrite({
+    const publishRecords = () =>
+      publishPluginRecordsWithoutConfigWrite({
         previousInstallRecords: pluginInstallRecords,
         nextInstallRecords,
         nextConfig,
-        deferredPluginMigrations: params.configWriteOptions.deferredPluginMigrations,
+        deferredPluginMigrations,
         assertConfigPathForWrite: params.configWriteOptions.assertConfigPathForWrite,
         assertCurrent,
         beforeCommit,
-      }));
+      });
+    const recordsOnly =
+      changedPaths.length === 0 &&
+      !migration?.changed &&
+      (await (migration ? migration.publish(nextConfig, publishRecords) : publishRecords()));
     if (!recordsOnly) {
       await transformConfigFileWithRetry({
         writeOptions: {
           ...mutationWriteOptions,
+          deferredPluginMigrations,
           observe: false,
           assertCurrent,
           beforeCommit,
@@ -593,14 +615,18 @@ async function updatePluginsAfterCoreUpdateWithLease(
           return { nextConfig: candidate };
         },
         commit: async ({ nextConfig: candidate, baseHash, writeOptions }) => {
-          const { configWrite } = await commitPluginInstallRecordsWithConfig({
-            beforePersistentEffect: beforeRecordWrite,
-            previousInstallRecords: pluginInstallRecords,
-            nextInstallRecords,
-            nextConfig: candidate,
-            baseHash,
-            writeOptions,
-          });
+          const commit = () =>
+            commitPluginInstallRecordsWithConfig({
+              beforePersistentEffect: beforeRecordWrite,
+              previousInstallRecords: pluginInstallRecords,
+              nextInstallRecords,
+              nextConfig: candidate,
+              baseHash,
+              writeOptions,
+            });
+          const { configWrite } = await (migration
+            ? migration.publish(candidate, commit)
+            : commit());
           return {
             config: configWrite.nextConfig,
             persistedHash: configWrite.persistedHash,
@@ -608,6 +634,14 @@ async function updatePluginsAfterCoreUpdateWithLease(
             afterWrite: configWrite.afterWrite,
           };
         },
+      });
+    }
+    if (migration?.activationWarning) {
+      reloadTargets = undefined;
+      warnings.push({
+        reason: "plugin-activation-deferred",
+        message: migration.activationWarning,
+        guidance: ["openclaw doctor --fix"],
       });
     }
     if (!params.json) {
@@ -664,9 +698,7 @@ async function updatePluginsAfterCoreUpdateWithLease(
       outcomes: pluginUpdateOutcomes,
     },
     integrityDrifts,
-    reloadTargets: pluginsChanged
-      ? collectPluginReloadTargets(pluginInstallRecords, pluginConfig.plugins?.installs ?? {})
-      : undefined,
+    reloadTargets,
   };
 
   if (params.json) {

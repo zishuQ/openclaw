@@ -122,7 +122,7 @@ function withInstalledPlugin(
   );
 }
 
-it("publishes the replacement Doctor config when a ClawHub update reuses the installed path", async () => {
+it.each(["explicit", "background"])("migrates settings on same-path %s updates", async (mode) => {
   await withInstalledPlugin("clawhub", async ({ state, config, previous, root }) => {
     expect(
       await readPluginDoctorContracts({
@@ -144,16 +144,26 @@ it("publishes the replacement Doctor config when a ClawHub update reuses the ins
         outcomes: [{ pluginId: "codex", status: "updated", message: "Updated codex to 2026.9.7." }],
       };
     });
-    await runPluginUpdateCommand({ ids: ["codex"], opts: {} });
+    if (mode === "background") {
+      const { maintainPlugins } = await import("../update/plugins.js");
+      const result = await maintainPlugins({
+        channel: "stable",
+        timeoutMs: 5000,
+        acceptCapabilities: false,
+      });
+      expect(result.reloadTargets).toMatchObject([{ pluginId: "codex" }]);
+    } else {
+      await runPluginUpdateCommand({ ids: ["codex"], opts: {} });
+      expect(defaultRuntime.log).toHaveBeenCalledWith(
+        "Updates saved; they will load on the next Gateway start.",
+      );
+    }
     expect(
       JSON.parse(fs.readFileSync(state.configPath, "utf8")).plugins.entries.codex.config,
     ).toEqual({ generation: "2026.9.7" });
     expect(await readPersistedInstalledPluginIndexInstallRecordsAsync({ env: state.env })).toEqual({
       codex: next,
     });
-    expect(defaultRuntime.log).toHaveBeenCalledWith(
-      "Updates saved; they will load on the next Gateway start.",
-    );
   });
 });
 
